@@ -89,16 +89,25 @@ class WebhookConversationEntity(
         except conversation.ConverseError as err:
             return err.as_conversation_result()
 
-        await self._async_handle_chat_log(user_input, chat_log)
+        continue_conversation = await self._async_handle_chat_log(user_input, chat_log)
 
-        return conversation.async_get_result_from_chat_log(user_input, chat_log)
+        result = conversation.async_get_result_from_chat_log(user_input, chat_log)
+        if continue_conversation:
+            # The webhook asked to keep listening for a follow-up, beyond Home
+            # Assistant's own rule of continuing after a question.
+            result.continue_conversation = True
+        return result
 
     async def _async_handle_chat_log(
         self,
         user_input: conversation.ConversationInput,
         chat_log: conversation.ChatLog,
-    ) -> None:
-        """Send the chat log to the webhook and process the response."""
+    ) -> bool:
+        """Send the chat log to the webhook and process the response.
+
+        Returns whether the webhook's final response asked to continue the
+        conversation.
+        """
         payload = self._build_payload(chat_log)
         user_messages = [
             self._convert_content_to_param(user_message)
@@ -145,14 +154,17 @@ class WebhookConversationEntity(
         )
 
         for _iteration in range(MAX_TOOL_ITERATIONS):
+            stream_state: dict[str, bool] = {}
             if self._streaming_enabled:
                 async for _ in chat_log.async_add_delta_content_stream(
                     self.entity_id,
-                    self._transform_webhook_stream(payload),
+                    self._transform_webhook_stream(payload, stream_state),
                 ):
                     pass
+                continue_conversation = stream_state.get("continue_conversation", False)
             else:
                 result = await self._send_payload(payload, allow_tool_only=True)
+                continue_conversation = result.get("continue_conversation") is True
                 reply = result.get(output_field)
                 tool_calls = _parse_tool_calls(result.get("tool_calls"))
                 async for _ in chat_log.async_add_assistant_content(
@@ -165,7 +177,7 @@ class WebhookConversationEntity(
                     pass
 
             if not chat_log.unresponded_tool_results:
-                break
+                return continue_conversation
 
             payload = self._build_payload(chat_log, include_last=True)
             payload["query"] = user_messages[-1]["content"]
@@ -186,15 +198,18 @@ class WebhookConversationEntity(
             payload["language"] = user_input.language
             payload["user_id"] = user_input.context.user_id
             payload["user_name"] = user.name if user else None
-        else:
-            raise HomeAssistantError(
-                f"Webhook tool call loop exceeded {MAX_TOOL_ITERATIONS} iterations"
-            )
+        raise HomeAssistantError(
+            f"Webhook tool call loop exceeded {MAX_TOOL_ITERATIONS} iterations"
+        )
 
     async def _transform_webhook_stream(
-        self, payload: WebhookConversationPayload
+        self, payload: WebhookConversationPayload, state: dict[str, bool]
     ) -> AsyncIterator[conversation.AssistantContentDeltaDict]:
-        """Transform webhook streaming content into HA format."""
+        """Transform webhook streaming content into HA format.
+
+        An end chunk carrying "continue_conversation": true is recorded in
+        state.
+        """
         yield {"role": "assistant"}
 
         async for chunk_data in self._send_payload_streaming(payload):
@@ -205,6 +220,10 @@ class WebhookConversationEntity(
                 tool_calls = _parse_tool_calls(chunk_data["tool_calls"])
                 if tool_calls:
                     yield {"tool_calls": tool_calls}
+            elif chunk_data.get("type") == "end":
+                state["continue_conversation"] = (
+                    chunk_data.get("continue_conversation") is True
+                )
 
     def _get_exposed_entities(self) -> list[dict[str, Any]]:
         states = [

@@ -322,6 +322,15 @@ When streaming is enabled, your webhook endpoint should return responses in a st
 {"type": "end"}
 ```
 
+### Continuing the Conversation
+
+By default, Home Assistant keeps a voice satellite listening for a follow-up (without the wake word) only when the reply ends with a question mark. A conversation webhook can ask for this after any reply by adding `"continue_conversation": true`:
+
+- without streaming, as a field of the JSON response: `{"output": "The kitchen lights are off.", "continue_conversation": true}`
+- with streaming, on the end chunk: `{"type": "end", "continue_conversation": true}`
+
+When the field is absent or not `true`, the question-mark rule applies as before. If nobody speaks, the satellite stops listening on its own.
+
 #### Example n8n Streaming Setup
 
 To implement streaming in your n8n workflow:
